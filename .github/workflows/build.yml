@@ -27,6 +27,17 @@ env:
   UA: firecrawl-local-builds
 
 jobs:
+  # GitHub 會停掉 60 天沒有提交的公開 repo 的排程;重新啟用 workflow 就會重算,不用塞空提交
+  keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+
   check:
     runs-on: ubuntu-24.04
     permissions:
