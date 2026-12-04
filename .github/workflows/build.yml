@@ -1,0 +1,134 @@
+name: Build firecrawl-local
+
+# Builds the firecrawl-local crate, unmodified, from crates.io for the
+# platforms upstream does not ship binaries for, and attaches the crate
+# source to the release so every binary comes with its AGPL source.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Crate version (empty: latest on crates.io)"
+        required: false
+      rebuild:
+        description: "Rebuild even if the release exists"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  UA: firecrawl-local-builds
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ inputs.version }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          set -euo pipefail
+          if [ -n "${WANTED:-}" ]; then
+            version="$WANTED"
+          else
+            version=$(curl -fsS -A "$UA" https://crates.io/api/v1/crates/firecrawl-local | jq -r .crate.max_stable_version)
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version: $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${REBUILD:-false}" != "true" ] && gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "v$version already released"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 的 glibc 2.35:比它新的發行版都能跑
+          - os: ubuntu-22.04
+            asset: linux-x64
+          - os: ubuntu-22.04-arm
+            asset: linux-arm64
+          - os: windows-2022
+            asset: windows-x64
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          if ! command -v cargo >/dev/null; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build
+        shell: bash
+        run: cargo install firecrawl-local --version "$VERSION" --locked --root out
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="firecrawl-local-$VERSION-${{ matrix.asset }}"
+          mkdir dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ./out/bin/firecrawl-local.exe --version
+            7z a "dist/$name.zip" ./out/bin/firecrawl-local.exe >/dev/null
+          else
+            ./out/bin/firecrawl-local --version
+            tar -C out/bin -czf "dist/$name.tar.gz" firecrawl-local
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Source and checksums
+        run: |
+          set -euo pipefail
+          curl -fsSL -A "$UA" -o "dist/firecrawl-local-$VERSION-source.crate" \
+            "https://static.crates.io/crates/firecrawl-local/firecrawl-local-$VERSION.crate"
+          (cd dist && sha256sum * > SHA256SUMS)
+      - name: Release
+        run: |
+          set -euo pipefail
+          notes="Unmodified build of [firecrawl-local $VERSION](https://crates.io/crates/firecrawl-local/$VERSION) from [firecrawl/firecrawl](https://github.com/firecrawl/firecrawl/tree/main/apps/local), AGPL-3.0. The \`-source.crate\` asset is the exact source these binaries were built from."
+          if gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" dist/* --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "v$VERSION" dist/* -R "$GITHUB_REPOSITORY" --title "firecrawl-local $VERSION" --notes "$notes"
+          fi
